@@ -1,0 +1,964 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Software Factory — Dashboard</title>
+<style>
+  /* ── Reset & tokens ───────────────────────────────────────────────── */
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg:          #0d1117;
+    --bg2:         #161b22;
+    --bg3:         #21262d;
+    --border:      #30363d;
+    --text:        #e6edf3;
+    --text-muted:  #8b949e;
+    --text-dim:    #6e7681;
+    --accent:      #58a6ff;
+    --green:       #3fb950;
+    --yellow:      #d29922;
+    --orange:      #f0883e;
+    --red:         #f85149;
+    --purple:      #bc8cff;
+    --cyan:        #39d353;
+    --radius:      8px;
+    --radius-sm:   4px;
+    --mono:        'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, monospace;
+    --sans:        -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+    --shadow:      0 1px 3px rgba(0,0,0,.4), 0 4px 16px rgba(0,0,0,.3);
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+
+  /* ── Header ───────────────────────────────────────────────────────── */
+  .header {
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    height: 56px;
+    position: sticky;
+    top: 0;
+    z-index: 100;
+  }
+  .header-logo {
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .header-logo .icon { font-size: 22px; }
+  .header-subtitle {
+    color: var(--text-muted);
+    font-size: 13px;
+    border-left: 1px solid var(--border);
+    padding-left: 16px;
+    margin-left: 4px;
+  }
+  .header-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .pulse-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    animation: pulse 2s infinite;
+    display: inline-block;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%       { opacity: .5; transform: scale(.8); }
+  }
+  .last-refresh { color: var(--text-dim); font-size: 12px; }
+  .refresh-btn {
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font-size: 12px;
+    transition: background .15s;
+  }
+  .refresh-btn:hover { background: var(--border); }
+
+  /* ── Summary bar ──────────────────────────────────────────────────── */
+  .summary-bar {
+    display: flex;
+    gap: 1px;
+    background: var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+  .stat {
+    background: var(--bg2);
+    padding: 12px 24px;
+    flex: 1;
+    text-align: center;
+  }
+  .stat-value {
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1.1;
+  }
+  .stat-label { color: var(--text-muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+  .stat-value.green { color: var(--green); }
+  .stat-value.yellow { color: var(--yellow); }
+  .stat-value.red { color: var(--red); }
+  .stat-value.purple { color: var(--purple); }
+  .stat-value.blue { color: var(--accent); }
+
+  /* ── Main layout ──────────────────────────────────────────────────── */
+  .main {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 24px;
+    display: grid;
+    grid-template-columns: 1fr 380px;
+    gap: 24px;
+  }
+  @media (max-width: 1100px) {
+    .main { grid-template-columns: 1fr; }
+    .sidebar { order: -1; }
+  }
+
+  /* ── Section heading ──────────────────────────────────────────────── */
+  .section-title {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .6px;
+    color: var(--text-muted);
+    margin-bottom: 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge-count {
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 10px;
+  }
+
+  /* ── Job cards ────────────────────────────────────────────────────── */
+  .jobs-list { display: flex; flex-direction: column; gap: 12px; }
+
+  .job-card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    box-shadow: var(--shadow);
+    transition: border-color .15s;
+    cursor: pointer;
+  }
+  .job-card:hover { border-color: #444c56; }
+  .job-card.expanded { border-color: var(--accent); }
+
+  .job-card-header {
+    padding: 14px 16px;
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .job-status-icon {
+    font-size: 20px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .job-meta { flex: 1; min-width: 0; }
+  .job-title {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-bottom: 2px;
+  }
+  .job-id-line {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .job-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  /* ── Badges ───────────────────────────────────────────────────────── */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 20px;
+    white-space: nowrap;
+  }
+  .badge-status-intake    { background: rgba(88,166,255,.15); color: #58a6ff; border: 1px solid rgba(88,166,255,.3); }
+  .badge-status-spec      { background: rgba(188,140,255,.15); color: #bc8cff; border: 1px solid rgba(188,140,255,.3); }
+  .badge-status-build     { background: rgba(240,136,62,.15); color: #f0883e; border: 1px solid rgba(240,136,62,.3); }
+  .badge-status-gate      { background: rgba(210,153,34,.15); color: #d29922; border: 1px solid rgba(210,153,34,.3); }
+  .badge-status-review    { background: rgba(63,185,80,.15); color: #3fb950; border: 1px solid rgba(63,185,80,.3); }
+  .badge-status-approve   { background: rgba(63,185,80,.2); color: #3fb950; border: 1px solid rgba(63,185,80,.4); }
+  .badge-status-done      { background: rgba(63,185,80,.2); color: #3fb950; border: 1px solid rgba(63,185,80,.4); }
+  .badge-status-needs-human { background: rgba(248,81,73,.15); color: #f85149; border: 1px solid rgba(248,81,73,.3); }
+  .badge-status-rejected  { background: rgba(110,118,129,.15); color: #8b949e; border: 1px solid rgba(110,118,129,.3); }
+
+  .badge-risk-low    { background: rgba(63,185,80,.12); color: #3fb950; border: 1px solid rgba(63,185,80,.25); }
+  .badge-risk-medium { background: rgba(210,153,34,.12); color: #d29922; border: 1px solid rgba(210,153,34,.25); }
+  .badge-risk-high   { background: rgba(248,81,73,.12); color: #f85149; border: 1px solid rgba(248,81,73,.25); }
+  .badge-risk-null, .badge-risk-unknown { background: rgba(110,118,129,.1); color: #8b949e; border: 1px solid var(--border); }
+
+  /* ── Stage pipeline bar ───────────────────────────────────────────── */
+  .pipeline-bar {
+    padding: 0 16px 14px;
+    display: flex;
+    gap: 2px;
+    align-items: center;
+  }
+  .stage-node {
+    flex: 1;
+    text-align: center;
+    position: relative;
+  }
+  .stage-node::after {
+    content: '';
+    position: absolute;
+    right: -2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 4px;
+    height: 1px;
+    background: var(--border);
+  }
+  .stage-node:last-child::after { display: none; }
+  .stage-label {
+    font-size: 9px;
+    text-transform: uppercase;
+    letter-spacing: .4px;
+    color: var(--text-dim);
+    margin-bottom: 4px;
+    white-space: nowrap;
+  }
+  .stage-dot {
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: var(--bg3);
+    border: 2px solid var(--border);
+    margin: 0 auto;
+  }
+  .stage-node.done   .stage-dot { background: var(--green); border-color: var(--green); }
+  .stage-node.active .stage-dot { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 6px var(--accent); animation: pulse 1.5s infinite; }
+  .stage-node.failed .stage-dot { background: var(--red); border-color: var(--red); }
+
+  /* ── Metric chips ─────────────────────────────────────────────────── */
+  .metrics-row {
+    padding: 0 16px 14px;
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .metric-chip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .metric-chip .val { color: var(--text); font-weight: 600; font-family: var(--mono); }
+  .metric-chip .icon { font-size: 13px; }
+
+  /* ── Artifact panel ───────────────────────────────────────────────── */
+  .artifact-panel {
+    display: none;
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .job-card.expanded .artifact-panel { display: block; }
+
+  .artifact-tabs {
+    display: flex;
+    gap: 2px;
+    padding: 8px 12px 0;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .artifact-tabs::-webkit-scrollbar { display: none; }
+  .artifact-tab {
+    padding: 6px 12px;
+    font-size: 12px;
+    color: var(--text-muted);
+    cursor: pointer;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    white-space: nowrap;
+    border: 1px solid transparent;
+    border-bottom: none;
+    margin-bottom: -1px;
+    transition: color .15s;
+  }
+  .artifact-tab:hover { color: var(--text); background: var(--bg2); }
+  .artifact-tab.active {
+    color: var(--text);
+    background: var(--bg2);
+    border-color: var(--border);
+  }
+  .artifact-tab .verdict-pass   { color: var(--green); font-weight: 700; }
+  .artifact-tab .verdict-changes{ color: var(--red); font-weight: 700; }
+  .artifact-tab .verdict-ready  { color: var(--green); font-weight: 700; }
+  .artifact-tab .verdict-blocked{ color: var(--red); font-weight: 700; }
+
+  .artifact-content {
+    padding: 16px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 400px;
+    overflow-y: auto;
+    color: var(--text-muted);
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+  .artifact-content.empty {
+    color: var(--text-dim);
+    font-style: italic;
+    font-family: var(--sans);
+  }
+  /* Markdown-ish highlighting inside artifact pane */
+  .artifact-content .hl-verdict-pass    { color: var(--green); font-weight: 700; }
+  .artifact-content .hl-verdict-changes { color: var(--red); font-weight: 700; }
+  .artifact-content .hl-status-ready    { color: var(--green); font-weight: 700; }
+  .artifact-content .hl-status-blocked  { color: var(--red); font-weight: 700; }
+  .artifact-content .hl-decision-approve{ color: var(--green); font-weight: 700; }
+  .artifact-content .hl-decision-escalate{ color: var(--yellow); font-weight: 700; }
+  .artifact-content .hl-heading         { color: var(--accent); }
+  .artifact-content .hl-check-pass      { color: var(--green); }
+  .artifact-content .hl-check-fail      { color: var(--red); }
+
+  /* ── Empty state ──────────────────────────────────────────────────── */
+  .empty-state {
+    text-align: center;
+    padding: 80px 24px;
+    color: var(--text-dim);
+  }
+  .empty-state .icon { font-size: 48px; margin-bottom: 16px; }
+  .empty-state h2 { color: var(--text-muted); font-size: 16px; margin-bottom: 8px; }
+  .empty-state p { font-size: 13px; line-height: 1.6; }
+  .empty-state code {
+    background: var(--bg3);
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--accent);
+  }
+
+  /* ── Sidebar ──────────────────────────────────────────────────────── */
+  .sidebar { display: flex; flex-direction: column; gap: 20px; }
+
+  .config-card, .log-card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .card-header {
+    padding: 10px 14px;
+    background: var(--bg3);
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .5px;
+    color: var(--text-muted);
+  }
+  .config-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .config-row:last-child { border-bottom: none; }
+  .config-key { color: var(--text-muted); }
+  .config-val { font-family: var(--mono); color: var(--text); font-size: 12px; }
+
+  /* Stage history timeline */
+  .timeline { padding: 12px 14px; display: flex; flex-direction: column; gap: 0; }
+  .timeline-item {
+    display: flex;
+    gap: 10px;
+    padding-bottom: 10px;
+    position: relative;
+  }
+  .timeline-item:last-child { padding-bottom: 0; }
+  .timeline-line {
+    position: absolute;
+    left: 6px;
+    top: 14px;
+    bottom: 0;
+    width: 1px;
+    background: var(--border);
+  }
+  .timeline-item:last-child .timeline-line { display: none; }
+  .timeline-dot {
+    width: 13px; height: 13px;
+    border-radius: 50%;
+    background: var(--bg3);
+    border: 2px solid var(--border);
+    flex-shrink: 0;
+    margin-top: 2px;
+    position: relative;
+    z-index: 1;
+  }
+  .timeline-dot.done   { background: var(--green); border-color: var(--green); }
+  .timeline-dot.active { background: var(--accent); border-color: var(--accent); }
+  .timeline-dot.failed { background: var(--red); border-color: var(--red); }
+  .timeline-body { flex: 1; min-width: 0; }
+  .timeline-stage { font-weight: 600; font-size: 12px; }
+  .timeline-time  { font-size: 11px; color: var(--text-dim); font-family: var(--mono); }
+
+  /* Log stream */
+  .log-stream {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 10px 14px;
+    max-height: 220px;
+    overflow-y: auto;
+    color: var(--text-muted);
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .log-entry { display: flex; gap: 8px; }
+  .log-ts  { color: var(--text-dim); flex-shrink: 0; }
+  .log-msg { word-break: break-all; }
+  .log-msg.info  { color: var(--accent); }
+  .log-msg.ok    { color: var(--green); }
+  .log-msg.warn  { color: var(--yellow); }
+  .log-msg.error { color: var(--red); }
+
+  /* ── Cost bar ─────────────────────────────────────────────────────── */
+  .cost-bar-wrap { padding: 12px 14px; }
+  .cost-label { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px; }
+  .cost-label .val { font-family: var(--mono); font-weight: 700; color: var(--text); }
+  .cost-bar-track {
+    background: var(--bg3);
+    border-radius: 4px;
+    height: 6px;
+    overflow: hidden;
+  }
+  .cost-bar-fill {
+    height: 100%;
+    border-radius: 4px;
+    background: linear-gradient(90deg, var(--accent), var(--purple));
+    transition: width .6s ease;
+  }
+
+  /* ── Tooltip ──────────────────────────────────────────────────────── */
+  [title] { cursor: help; }
+
+  /* ── Error banner ─────────────────────────────────────────────────── */
+  .error-banner {
+    display: none;
+    background: rgba(248,81,73,.1);
+    border: 1px solid rgba(248,81,73,.3);
+    color: #f85149;
+    padding: 10px 20px;
+    font-size: 13px;
+    text-align: center;
+  }
+  .error-banner.visible { display: block; }
+
+  /* ── Scrollbars ───────────────────────────────────────────────────── */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+</style>
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────────────────── -->
+<header class="header">
+  <div class="header-logo">
+    <span class="icon">🏭</span>
+    Software Factory
+  </div>
+  <span class="header-subtitle">Issue → PR Pipeline</span>
+  <div class="header-right">
+    <span class="pulse-dot" id="pulse" title="Live polling every 2s"></span>
+    <span class="last-refresh" id="lastRefresh">—</span>
+    <button class="refresh-btn" onclick="fetchJobs()">↻ Refresh</button>
+  </div>
+</header>
+
+<!-- ── Error banner ─────────────────────────────────────────────────── -->
+<div class="error-banner" id="errorBanner"></div>
+
+<!-- ── Summary bar ──────────────────────────────────────────────────── -->
+<div class="summary-bar" id="summaryBar">
+  <div class="stat"><div class="stat-value blue" id="stat-active">0</div><div class="stat-label">Active</div></div>
+  <div class="stat"><div class="stat-value green" id="stat-done">0</div><div class="stat-label">Done</div></div>
+  <div class="stat"><div class="stat-value red" id="stat-human">0</div><div class="stat-label">Needs Human</div></div>
+  <div class="stat"><div class="stat-value purple" id="stat-cost">$0.00</div><div class="stat-label">Total Cost</div></div>
+  <div class="stat"><div class="stat-value yellow" id="stat-rework">0</div><div class="stat-label">Rework Rounds</div></div>
+</div>
+
+<!-- ── Main ─────────────────────────────────────────────────────────── -->
+<div class="main">
+  <!-- Left: job cards -->
+  <div>
+    <div class="section-title">
+      Active Jobs
+      <span class="badge-count" id="jobCount">0</span>
+    </div>
+    <div class="jobs-list" id="jobsList">
+      <div class="empty-state" id="emptyState">
+        <div class="icon">📭</div>
+        <h2>No jobs yet</h2>
+        <p>Create a job with<br>
+        <code>factory/bin/job create &lt;issue-number&gt;</code><br>
+        or run <code>/factory run</code> to process the queue.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right: sidebar -->
+  <div class="sidebar">
+
+    <!-- Config card -->
+    <div class="config-card">
+      <div class="card-header">⚙️ Pipeline Config</div>
+      <div id="configRows">
+        <div class="config-row"><span class="config-key">loading…</span></div>
+      </div>
+    </div>
+
+    <!-- Cost breakdown -->
+    <div class="config-card">
+      <div class="card-header">💰 Estimated Cost</div>
+      <div class="cost-bar-wrap">
+        <div class="cost-label">
+          <span class="config-key">Total (all jobs)</span>
+          <span class="val" id="totalCostVal">$0.000000</span>
+        </div>
+        <div class="cost-bar-track">
+          <div class="cost-bar-fill" id="costBarFill" style="width:0%"></div>
+        </div>
+      </div>
+      <div id="costBreakdown" style="padding: 0 14px 12px; font-size:12px; color: var(--text-muted);">
+        No cost data yet.
+      </div>
+    </div>
+
+    <!-- Log stream -->
+    <div class="log-card">
+      <div class="card-header">📋 Activity Log</div>
+      <div class="log-stream" id="logStream">
+        <div class="log-entry">
+          <span class="log-ts">--:--:--</span>
+          <span class="log-msg info">Dashboard started. Polling /api/jobs…</span>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+// ── Constants ────────────────────────────────────────────────────────
+const STAGES = ['intake','spec','build','gate','review','approve','done'];
+const TERMINAL = ['done','needs-human','rejected'];
+const POLL_MS  = 2000;
+
+const STATUS_ICONS = {
+  intake:       '🔍', spec:    '📝', build:  '🔨', gate:   '🧪',
+  review:       '👁️', approve: '✅', done:   '🎉',
+  'needs-human':'🚨', rejected:'❌'
+};
+const RISK_EMOJI = { LOW: '🟢', MEDIUM: '🟡', HIGH: '🔴', null: '⚪', unknown: '⚪' };
+
+// ── State ────────────────────────────────────────────────────────────
+let jobs      = [];
+let expanded  = new Set();
+let artifacts = {}; // job_id → {filename → content}
+let activeTab = {}; // job_id → filename
+let logLines  = [];
+
+// ── Logging ──────────────────────────────────────────────────────────
+function addLog(msg, level='info') {
+  const ts = new Date().toTimeString().slice(0,8);
+  logLines.push({ts, msg, level});
+  if (logLines.length > 100) logLines.shift();
+  renderLog();
+}
+function renderLog() {
+  const el = document.getElementById('logStream');
+  el.innerHTML = logLines.map(l =>
+    `<div class="log-entry"><span class="log-ts">${l.ts}</span>` +
+    `<span class="log-msg ${l.level}">${escHtml(l.msg)}</span></div>`
+  ).join('');
+  el.scrollTop = el.scrollHeight;
+}
+
+// ── Fetch helpers ────────────────────────────────────────────────────
+async function apiFetch(url) {
+  const r = await fetch(url, {cache:'no-store'});
+  if (!r.ok) throw new Error(`HTTP ${r.status} — ${url}`);
+  return r.json();
+}
+async function textFetch(url) {
+  const r = await fetch(url, {cache:'no-store'});
+  if (!r.ok) return null;
+  return r.text();
+}
+
+// ── Main poll loop ───────────────────────────────────────────────────
+async function fetchJobs() {
+  try {
+    document.getElementById('pulse').style.background = 'var(--accent)';
+    jobs = await apiFetch('/api/jobs');
+    document.getElementById('lastRefresh').textContent =
+      'Updated ' + new Date().toLocaleTimeString();
+    document.getElementById('errorBanner').classList.remove('visible');
+    renderAll();
+    // Eagerly load artifacts for expanded jobs
+    for (const id of expanded) {
+      await loadArtifacts(id);
+    }
+  } catch (e) {
+    const msg = e.message || String(e);
+    document.getElementById('errorBanner').textContent =
+      '⚠ Cannot reach API — is the dashboard server running?  ' + msg;
+    document.getElementById('errorBanner').classList.add('visible');
+    addLog(msg, 'error');
+  } finally {
+    document.getElementById('pulse').style.background = 'var(--green)';
+  }
+}
+
+async function fetchConfig() {
+  try {
+    const cfg = await apiFetch('/api/config');
+    renderConfig(cfg);
+  } catch (_) { /* config optional */ }
+}
+
+async function loadArtifacts(jobId) {
+  if (!artifacts[jobId]) artifacts[jobId] = {};
+  const ARTIFACT_FILES = [
+    'intake.md','spec.md','build.md',
+    'review-code.md','review-ux.md','review-ui.md','review-security.md',
+    'decision.md'
+  ];
+  for (const f of ARTIFACT_FILES) {
+    if (artifacts[jobId][f] !== undefined) continue; // already cached
+    const content = await textFetch(`/api/jobs/${jobId}/artifacts/${f}`);
+    if (content !== null) {
+      artifacts[jobId][f] = content;
+      addLog(`Loaded ${jobId.slice(-8)} / ${f}`, 'ok');
+    }
+  }
+}
+
+// ── Render all ───────────────────────────────────────────────────────
+function renderAll() {
+  renderSummary();
+  renderJobCards();
+}
+
+function renderSummary() {
+  const active   = jobs.filter(j => !TERMINAL.includes(j.status)).length;
+  const done     = jobs.filter(j => j.status === 'done').length;
+  const human    = jobs.filter(j => j.status === 'needs-human').length;
+  const rework   = jobs.reduce((s, j) => s + (j.rework_rounds||0), 0);
+  const totalCost= jobs.reduce((s, j) =>
+    s + (j.metrics||[]).reduce((a, m) => a + (m.cost_usd||0), 0), 0);
+
+  document.getElementById('stat-active').textContent  = active;
+  document.getElementById('stat-done').textContent    = done;
+  document.getElementById('stat-human').textContent   = human;
+  document.getElementById('stat-rework').textContent  = rework;
+  document.getElementById('stat-cost').textContent    = '$' + totalCost.toFixed(4);
+  document.getElementById('totalCostVal').textContent = '$' + totalCost.toFixed(6);
+  document.getElementById('jobCount').textContent     = jobs.length;
+
+  // Cost bar (max $1 for display scale)
+  const pct = Math.min(100, totalCost / 1 * 100);
+  document.getElementById('costBarFill').style.width  = pct + '%';
+
+  // Cost breakdown by job
+  if (jobs.length > 0 && totalCost > 0) {
+    document.getElementById('costBreakdown').innerHTML = jobs
+      .filter(j => (j.metrics||[]).length > 0)
+      .map(j => {
+        const c = (j.metrics||[]).reduce((a,m) => a+(m.cost_usd||0), 0);
+        return `<div style="display:flex;justify-content:space-between;padding:2px 0">
+          <span style="color:var(--text-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px"
+            title="${j.id}">#${j.issue_number} — ${escHtml(j.title.slice(0,30))}</span>
+          <span style="font-family:var(--mono);color:var(--text)">$${c.toFixed(4)}</span>
+        </div>`;
+      }).join('') || 'No cost data yet.';
+  }
+}
+
+function renderJobCards() {
+  const list = document.getElementById('jobsList');
+  document.getElementById('emptyState').style.display = jobs.length ? 'none' : 'block';
+
+  // Build a map of existing cards by id
+  const existing = {};
+  list.querySelectorAll('.job-card[data-job-id]').forEach(el => {
+    existing[el.dataset.jobId] = el;
+  });
+
+  // Remove cards for deleted jobs
+  Object.keys(existing).forEach(id => {
+    if (!jobs.find(j => j.id === id)) existing[id].remove();
+  });
+
+  // Insert / update cards
+  jobs.forEach((job, idx) => {
+    let card = existing[job.id];
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'job-card';
+      card.dataset.jobId = job.id;
+      card.addEventListener('click', (e) => {
+        if (e.target.closest('.artifact-tab')) return;
+        toggleExpand(job.id);
+      });
+    }
+    card.innerHTML = buildCardHtml(job);
+    if (expanded.has(job.id)) card.classList.add('expanded');
+    else card.classList.remove('expanded');
+
+    if (idx < list.children.length) {
+      list.insertBefore(card, list.children[idx]);
+    } else {
+      list.appendChild(card);
+    }
+  });
+}
+
+function buildCardHtml(job) {
+  const riskKey = (job.risk||'unknown').toLowerCase();
+  const statusKey = job.status;
+  const elapsed = elapsedStr(job.created_at);
+  const cost = (job.metrics||[]).reduce((a,m) => a+(m.cost_usd||0), 0);
+  const roundsMax = `${job.rework_rounds||0}/${job.max_rework_rounds||2}`;
+  const hasArtifacts = artifacts[job.id] &&
+    Object.keys(artifacts[job.id]).length > 0;
+
+  // Stage pipeline dots
+  const pipelineDots = STAGES.map(s => {
+    const si = STAGES.indexOf(s);
+    const ci = STAGES.indexOf(job.status);
+    let cls = '';
+    if (s === job.status) cls = 'active';
+    else if (si < ci || job.status === 'done') cls = 'done';
+    return `<div class="stage-node ${cls}">
+      <div class="stage-label">${s}</div>
+      <div class="stage-dot"></div>
+    </div>`;
+  }).join('');
+
+  // Metrics row
+  const tokenIn  = (job.metrics||[]).reduce((a,m)=>a+(m.tokens_in||0),0);
+  const tokenOut = (job.metrics||[]).reduce((a,m)=>a+(m.tokens_out||0),0);
+
+  // Artifact tabs
+  const artifactFiles = artifacts[job.id] ? Object.keys(artifacts[job.id]) : [];
+  const tabHtml = artifactFiles.length > 0
+    ? artifactFiles.map(f => {
+        const isActive = (activeTab[job.id] === f) ||
+          (!activeTab[job.id] && f === artifactFiles[0]);
+        const verdict = getVerdict(artifacts[job.id][f]);
+        return `<div class="artifact-tab ${isActive ? 'active':''}"`+
+          ` onclick="selectTab('${job.id}','${f}',event)">`+
+          `${f.replace('.md','')}` +
+          (verdict ? ` <span class="verdict-${verdict.toLowerCase()}">[${verdict}]</span>` : '') +
+          `</div>`;
+      }).join('')
+    : (expanded.has(job.id) ? '<div class="artifact-tab">Loading…</div>' : '');
+
+  const currentTab = activeTab[job.id] || artifactFiles[0];
+  const currentContent = currentTab && artifacts[job.id]
+    ? artifacts[job.id][currentTab] : null;
+
+  return `
+    <div class="job-card-header">
+      <div class="job-status-icon" title="${statusKey}">${STATUS_ICONS[statusKey]||'•'}</div>
+      <div class="job-meta">
+        <div class="job-title" title="${escHtml(job.id)}">#${job.issue_number} — ${escHtml(job.title)}</div>
+        <div class="job-id-line">
+          <span title="Job ID">${job.id}</span>
+          <span>·</span>
+          <span title="Port">:${job.port}</span>
+        </div>
+      </div>
+      <div class="job-badges">
+        <span class="badge badge-status-${statusKey}">${statusKey}</span>
+        <span class="badge badge-risk-${riskKey}" title="Risk tier">
+          ${RISK_EMOJI[job.risk||'unknown']} ${(job.risk||'?').toUpperCase()}
+        </span>
+      </div>
+    </div>
+
+    <div class="pipeline-bar">${pipelineDots}</div>
+
+    <div class="metrics-row">
+      <span class="metric-chip" title="Elapsed time since job creation">
+        <span class="icon">⏱</span><span class="val">${elapsed}</span>
+      </span>
+      <span class="metric-chip" title="Rework rounds used / max">
+        <span class="icon">🔄</span><span class="val">${roundsMax}</span> rework
+      </span>
+      <span class="metric-chip" title="Estimated API cost">
+        <span class="icon">💰</span><span class="val">$${cost.toFixed(4)}</span>
+      </span>
+      ${tokenIn > 0 ? `<span class="metric-chip" title="Tokens: in / out">
+        <span class="icon">🔢</span><span class="val">${fmtNum(tokenIn+tokenOut)}</span> tok
+      </span>` : ''}
+    </div>
+
+    <div class="artifact-panel">
+      <div class="artifact-tabs">${tabHtml}</div>
+      <div class="artifact-content ${currentContent ? '' : 'empty'}">${
+        currentContent
+          ? highlightArtifact(currentContent)
+          : (expanded.has(job.id) ? 'Loading artifact…' : '')
+      }</div>
+    </div>
+  `;
+}
+
+// ── Interactions ──────────────────────────────────────────────────────
+async function toggleExpand(jobId) {
+  if (expanded.has(jobId)) {
+    expanded.delete(jobId);
+  } else {
+    expanded.add(jobId);
+    await loadArtifacts(jobId);
+    addLog(`Opened job ${jobId.slice(-12)}`, 'info');
+  }
+  renderJobCards();
+}
+
+function selectTab(jobId, filename, event) {
+  event.stopPropagation();
+  activeTab[jobId] = filename;
+  renderJobCards();
+}
+
+// ── Config rendering ──────────────────────────────────────────────────
+function renderConfig(cfg) {
+  const rows = [
+    ['Label',       cfg.label || '—'],
+    ['Concurrency', cfg.concurrency || '—'],
+    ['Base Port',   cfg.base_port || '—'],
+    ['Max Rework',  cfg.max_rework_rounds || '—'],
+    ['Intake',      tierModel(cfg, 'intake')],
+    ['Spec',        tierModel(cfg, 'spec')],
+    ['Builder',     tierModel(cfg, 'builder')],
+    ['Reviewer ⚙',  tierModel(cfg, 'reviewer_code')],
+    ['Reviewer 🔒', tierModel(cfg, 'reviewer_security')],
+    ['Approver',    tierModel(cfg, 'approver')],
+  ];
+  document.getElementById('configRows').innerHTML = rows.map(([k,v]) =>
+    `<div class="config-row">
+      <span class="config-key">${k}</span>
+      <span class="config-val">${escHtml(String(v))}</span>
+    </div>`
+  ).join('');
+}
+
+function tierModel(cfg, role) {
+  const tier = (cfg.models||{})[role];
+  const model = (cfg.model_tiers||{})[tier];
+  return tier ? `${tier} → ${model||'?'}` : '—';
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────
+function escHtml(s) {
+  return String(s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;');
+}
+function elapsedStr(iso) {
+  if (!iso) return '—';
+  const ms  = Date.now() - new Date(iso).getTime();
+  const s   = Math.floor(ms / 1000);
+  if (s < 60)   return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60)   return `${m}m ${s%60}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m%60}m`;
+}
+function fmtNum(n) {
+  return n >= 1000 ? (n/1000).toFixed(1)+'k' : String(n);
+}
+function getVerdict(content) {
+  if (!content) return null;
+  const first = content.trim().split('\n')[0];
+  if (/VERDICT: PASS/.test(first))    return 'PASS';
+  if (/VERDICT: CHANGES/.test(first)) return 'CHANGES';
+  if (/STATUS: READY/.test(first))    return 'READY';
+  if (/STATUS: BLOCKED/.test(first))  return 'BLOCKED';
+  if (/DECISION: APPROVE/.test(first))return 'APPROVE';
+  if (/DECISION: ESCALATE/.test(first))return 'ESCALATE';
+  return null;
+}
+function highlightArtifact(raw) {
+  // Apply basic syntax highlighting to artifact markdown
+  return escHtml(raw)
+    .replace(/VERDICT: PASS/g,    '<span class="hl-verdict-pass">VERDICT: PASS</span>')
+    .replace(/VERDICT: CHANGES/g, '<span class="hl-verdict-changes">VERDICT: CHANGES</span>')
+    .replace(/STATUS: READY/g,    '<span class="hl-status-ready">STATUS: READY</span>')
+    .replace(/STATUS: BLOCKED/g,  '<span class="hl-status-blocked">STATUS: BLOCKED</span>')
+    .replace(/DECISION: APPROVE/g,'<span class="hl-decision-approve">DECISION: APPROVE</span>')
+    .replace(/DECISION: ESCALATE/g,'<span class="hl-decision-escalate">DECISION: ESCALATE</span>')
+    .replace(/^(#{1,3} .+)$/gm,   '<span class="hl-heading">$1</span>')
+    .replace(/(✔|✅)/g,           '<span class="hl-check-pass">$1</span>')
+    .replace(/(✘|❌)/g,           '<span class="hl-check-fail">$1</span>');
+}
+
+// ── Boot ─────────────────────────────────────────────────────────────
+fetchConfig();
+fetchJobs();
+setInterval(fetchJobs, POLL_MS);
+</script>
+</body>
+</html>
