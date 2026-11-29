@@ -1,0 +1,35 @@
+# =============================================================================
+# Software Factory — .gitignore
+# =============================================================================
+
+# Job state files (written at runtime; not committed)
+factory/jobs/
+
+# Git worktrees live outside the repo root by default,
+# but guard against any in-tree placement.
+.worktrees/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+
+# Node / Python / Rust build artifacts (populated in later phases)
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+dist/
+build/
+target/
+
+# Environment secrets
+.env
+.env.local
+.env.*.local

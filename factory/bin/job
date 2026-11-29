@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+# =============================================================================
+# factory/bin/job  –  Sole writer of factory/jobs/<job-id>/job.json
+#
+# Usage:
+#   job queue
+#   job create <issue-number>
+#   job advance <job-id> <stage>
+#   job feedback <job-id> <message>
+#   job metrics <job-id> <stage> <tokens_in> <tokens_out> <duration_sec>
+#   job cleanup <job-id>
+#
+# All commands are idempotent where possible.  State is stored exclusively in
+# factory/jobs/<job-id>/job.json; nothing else should write that file.
+# =============================================================================
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Paths / constants
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FACTORY_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$FACTORY_DIR/.." && pwd)"
+
+CONFIG="$FACTORY_DIR/config.json"
+JOBS_DIR="$FACTORY_DIR/jobs"
+WORKTREES_ROOT="$REPO_ROOT/../worktrees"
+
+# Requires: jq, gh, git
+for cmd in jq gh git; do
+  if ! command -v "$cmd" &>/dev/null; then
+    echo "[job] ERROR: required command '$cmd' not found in PATH" >&2
+    exit 1
+  fi
+done
+
+# Load config helpers
+cfg() { jq -r "$1" "$CONFIG"; }
+
+LABEL="$(cfg '.label')"
+BASE_PORT="$(cfg '.base_port')"
+CONCURRENCY="$(cfg '.concurrency')"
+MAX_REWORK="$(cfg '.max_rework_rounds')"
+
+# Valid linear stage order (used for transition validation)
+STAGES=(intake spec build gate review approve done)
+TERMINAL_STAGES=(done needs-human rejected)
+
+# ---------------------------------------------------------------------------
+# Utility helpers
+# ---------------------------------------------------------------------------
+log()  { echo "[job] $*"; }
+err()  { echo "[job] ERROR: $*" >&2; exit 1; }
+now()  { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+
+# Generate a job-id: factory-<issue>-<short-sha>
+make_job_id() {
+  local issue="$1"
+  local sha
+  sha="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "init")"
+  echo "factory-${issue}-${sha}"
+}
+
+# Return the index of a stage in STAGES, or -1 if not found
+stage_index() {
+  local target="$1"
+  for i in "${!STAGES[@]}"; do
+    [[ "${STAGES[$i]}" == "$target" ]] && echo "$i" && return 0
+  done
+  echo -1
+}
+
+is_terminal() {
+  local s="$1"
+  for t in "${TERMINAL_STAGES[@]}"; do
+    [[ "$s" == "$t" ]] && return 0
+  done
+  return 1
+}
+
+# Atomic JSON write: write to tmp then mv
+write_job_json() {
+  local job_dir="$1"
+  local json="$2"
+  local tmp
+  tmp="$(mktemp "${job_dir}/job.json.XXXXXX")"
+  echo "$json" > "$tmp"
+  mv "$tmp" "${job_dir}/job.json"
+}
+
+# Read a field from a job.json
+job_field() {
+  local job_dir="$1"
+  local field="$2"
+  jq -r "$field" "${job_dir}/job.json"
+}
+
+# Assign a port: base_port + (issue_number mod 100) so ports spread out
+assign_port() {
+  local issue="$1"
+  echo $(( BASE_PORT + (issue % 100) ))
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: queue
+# Lists open GitHub issues with the factory label; outputs JSON array.
+# ---------------------------------------------------------------------------
+cmd_queue() {
+  log "Polling open issues with label='$LABEL' ..."
+  local issues
+  issues="$(gh issue list \
+    --label "$LABEL" \
+    --state open \
+    --json number,title,createdAt,assignees,labels \
+    --limit "$((CONCURRENCY * 10))")"
+
+  local count
+  count="$(echo "$issues" | jq 'length')"
+  log "Found $count issue(s) with label '$LABEL'."
+  echo "$issues"
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: create <issue-number>
+# ---------------------------------------------------------------------------
+cmd_create() {
+  [[ $# -lt 1 ]] && err "Usage: job create <issue-number>"
+  local issue_number="$1"
+  [[ "$issue_number" =~ ^[0-9]+$ ]] || err "Issue number must be an integer."
+
+  local job_id
+  job_id="$(make_job_id "$issue_number")"
+  local job_dir="$JOBS_DIR/$job_id"
+  local job_json="$job_dir/job.json"
+
+  if [[ -f "$job_json" ]]; then
+    log "Job $job_id already exists; skipping creation."
+    cat "$job_json"
+    return 0
+  fi
+
+  # Fetch issue metadata from GitHub
+  log "Fetching issue #$issue_number from GitHub ..."
+  local issue_data
+  issue_data="$(gh issue view "$issue_number" --json number,title,body,labels,createdAt)"
+  local title
+  title="$(echo "$issue_data" | jq -r '.title')"
+
+  # Create job directory
+  mkdir -p "$job_dir"
+
+  # Create Git branch
+  local branch="factory/${job_id}"
+  if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
+    log "Branch '$branch' already exists."
+  else
+    log "Creating branch '$branch' ..."
+    git -C "$REPO_ROOT" branch "$branch" HEAD
+  fi
+
+  # Create Git worktree
+  local worktree_path="$WORKTREES_ROOT/$job_id"
+  mkdir -p "$WORKTREES_ROOT"
+  if [[ -d "$worktree_path" ]]; then
+    log "Worktree at '$worktree_path' already exists."
+  else
+    log "Creating worktree at '$worktree_path' ..."
+    git -C "$REPO_ROOT" worktree add "$worktree_path" "$branch"
+  fi
+
+  # Assign isolated port
+  local port
+  port="$(assign_port "$issue_number")"
+  log "Assigned port: $port"
+
+  # Write initial job.json
+  local ts
+  ts="$(now)"
+  local json
+  json="$(jq -n \
+    --arg id          "$job_id" \
+    --argjson issue   "$issue_number" \
+    --arg title       "$title" \
+    --arg status      "intake" \
+    --arg branch      "$branch" \
+    --arg worktree    "$worktree_path" \
+    --argjson port    "$port" \
+    --arg created_at  "$ts" \
+    --arg updated_at  "$ts" \
+    --argjson max_rework "$MAX_REWORK" \
+    --argjson rework_rounds 0 \
+    '{
+      id:            $id,
+      issue_number:  $issue,
+      title:         $title,
+      status:        $status,
+      branch:        $branch,
+      worktree:      $worktree,
+      port:          $port,
+      risk:          null,
+      rework_rounds: $rework_rounds,
+      max_rework_rounds: $max_rework,
+      created_at:    $created_at,
+      updated_at:    $updated_at,
+      stage_history: [],
+      metrics:       [],
+      feedback:      []
+    }')"
+
+  write_job_json "$job_dir" "$json"
+  log "Created job: $job_id"
+  echo "$json"
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: advance <job-id> <stage>
+# ---------------------------------------------------------------------------
+cmd_advance() {
+  [[ $# -lt 2 ]] && err "Usage: job advance <job-id> <stage>"
+  local job_id="$1"
+  local next_stage="$2"
+  local job_dir="$JOBS_DIR/$job_id"
+  local job_json="$job_dir/job.json"
+
+  [[ -f "$job_json" ]] || err "Job not found: $job_id"
+
+  local current_status
+  current_status="$(job_field "$job_dir" '.status')"
+
+  # Allow re-entry into same stage (idempotent)
+  if [[ "$current_status" == "$next_stage" ]]; then
+    log "Job $job_id is already at stage '$next_stage'; no-op."
+    return 0
+  fi
+
+  # Terminal stages cannot advance further (except to needs-human/rejected)
+  if is_terminal "$current_status" && \
+     [[ "$next_stage" != "needs-human" && "$next_stage" != "rejected" ]]; then
+    err "Job $job_id is in terminal stage '$current_status'; cannot advance to '$next_stage'."
+  fi
+
+  # Validate linear ordering for non-terminal transitions
+  if ! is_terminal "$next_stage"; then
+    local curr_idx next_idx
+    curr_idx="$(stage_index "$current_status")"
+    next_idx="$(stage_index "$next_stage")"
+    # Allow backward only for rework (build re-entry after review CHANGES)
+    if [[ "$curr_idx" -ge 0 && "$next_idx" -ge 0 ]]; then
+      if [[ "$next_idx" -lt "$((curr_idx - 1))" ]]; then
+        err "Invalid stage transition: '$current_status' -> '$next_stage' (can only go forward or one step back for rework)."
+      fi
+    fi
+  fi
+
+  local ts
+  ts="$(now)"
+
+  # Build updated JSON
+  local updated
+  updated="$(jq \
+    --arg status     "$next_stage" \
+    --arg prev       "$current_status" \
+    --arg ts         "$ts" \
+    '.status = $status |
+     .updated_at = $ts |
+     .stage_history += [{stage: $prev, exited_at: $ts, next: $status}]' \
+    "$job_json")"
+
+  write_job_json "$job_dir" "$updated"
+  log "Job $job_id: $current_status -> $next_stage"
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: feedback <job-id> <message>
+# ---------------------------------------------------------------------------
+cmd_feedback() {
+  [[ $# -lt 2 ]] && err "Usage: job feedback <job-id> <message>"
+  local job_id="$1"
+  shift
+  local message="$*"
+  local job_dir="$JOBS_DIR/$job_id"
+  local job_json="$job_dir/job.json"
+
+  [[ -f "$job_json" ]] || err "Job not found: $job_id"
+
+  local rework_rounds
+  rework_rounds="$(job_field "$job_dir" '.rework_rounds')"
+  local max_rework
+  max_rework="$(job_field "$job_dir" '.max_rework_rounds')"
+
+  if [[ "$rework_rounds" -ge "$max_rework" ]]; then
+    log "Max rework rounds ($max_rework) reached; escalating to needs-human."
+    cmd_advance "$job_id" "needs-human"
+    return 0
+  fi
+
+  local n=$(( rework_rounds + 1 ))
+  local feedback_file="$job_dir/feedback-${n}.md"
+  local ts
+  ts="$(now)"
+
+  # Write feedback markdown
+  cat > "$feedback_file" <<EOF
+# Feedback Round $n
+
+**Job:** $job_id
+**Recorded At:** $ts
+
+## Notes
+
+$message
+EOF
+
+  # Update job.json: increment rework_rounds, record feedback, reset to build
+  local updated
+  updated="$(jq \
+    --argjson n "$n" \
+    --arg msg   "$message" \
+    --arg ts    "$ts" \
+    --arg file  "feedback-${n}.md" \
+    '.rework_rounds = $n |
+     .updated_at = $ts |
+     .status = "build" |
+     .feedback += [{round: $n, message: $msg, recorded_at: $ts, file: $file}] |
+     .stage_history += [{stage: .status, exited_at: $ts, next: "build", reason: "rework"}]' \
+    "$job_json")"
+
+  write_job_json "$job_dir" "$updated"
+  log "Feedback recorded (round $n); job $job_id reset to 'build'."
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: metrics <job-id> <stage> <tokens_in> <tokens_out> <duration_sec>
+# ---------------------------------------------------------------------------
+cmd_metrics() {
+  [[ $# -lt 5 ]] && err "Usage: job metrics <job-id> <stage> <tokens_in> <tokens_out> <duration_sec>"
+  local job_id="$1"
+  local stage="$2"
+  local tokens_in="$3"
+  local tokens_out="$4"
+  local duration_sec="$5"
+  local job_dir="$JOBS_DIR/$job_id"
+  local job_json="$job_dir/job.json"
+
+  [[ -f "$job_json" ]] || err "Job not found: $job_id"
+  [[ "$tokens_in"    =~ ^[0-9]+$     ]] || err "tokens_in must be an integer."
+  [[ "$tokens_out"   =~ ^[0-9]+$     ]] || err "tokens_out must be an integer."
+  [[ "$duration_sec" =~ ^[0-9]+(\.[0-9]+)?$ ]] || err "duration_sec must be a number."
+
+  # Rough cost estimate: Gemini Pro ~$0.00125 / 1K input, $0.005 / 1K output
+  local cost_usd
+  cost_usd="$(awk "BEGIN { printf \"%.6f\", ($tokens_in/1000*0.00125) + ($tokens_out/1000*0.005) }")"
+
+  local ts
+  ts="$(now)"
+
+  local updated
+  updated="$(jq \
+    --arg stage       "$stage" \
+    --argjson tin     "$tokens_in" \
+    --argjson tout    "$tokens_out" \
+    --arg dur         "$duration_sec" \
+    --arg cost        "$cost_usd" \
+    --arg ts          "$ts" \
+    '.metrics += [{
+       stage:        $stage,
+       tokens_in:    $tin,
+       tokens_out:   $tout,
+       duration_sec: ($dur | tonumber),
+       cost_usd:     ($cost | tonumber),
+       recorded_at:  $ts
+     }] |
+     .updated_at = $ts' \
+    "$job_json")"
+
+  write_job_json "$job_dir" "$updated"
+  log "Metrics recorded for job $job_id / stage $stage (cost: \$$cost_usd)."
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: cleanup <job-id>
+# ---------------------------------------------------------------------------
+cmd_cleanup() {
+  [[ $# -lt 1 ]] && err "Usage: job cleanup <job-id>"
+  local job_id="$1"
+  local job_dir="$JOBS_DIR/$job_id"
+  local job_json="$job_dir/job.json"
+
+  [[ -f "$job_json" ]] || err "Job not found: $job_id"
+
+  local branch worktree status
+  branch="$(job_field "$job_dir" '.branch')"
+  worktree="$(job_field "$job_dir" '.worktree')"
+  status="$(job_field "$job_dir" '.status')"
+
+  log "Cleaning up job $job_id (status: $status) ..."
+
+  # Remove worktree
+  if [[ -d "$worktree" ]]; then
+    log "Removing worktree: $worktree"
+    git -C "$REPO_ROOT" worktree remove --force "$worktree" 2>/dev/null || true
+    rm -rf "$worktree"
+  else
+    log "Worktree not found (already removed): $worktree"
+  fi
+
+  # Delete temporary branch (only if not merged yet)
+  if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
+    if [[ "$status" == "done" || "$status" == "rejected" ]]; then
+      log "Deleting branch: $branch"
+      git -C "$REPO_ROOT" branch -D "$branch" 2>/dev/null || true
+    else
+      log "Skipping branch deletion (job status: $status)."
+    fi
+  fi
+
+  local ts
+  ts="$(now)"
+
+  local updated
+  updated="$(jq \
+    --arg ts "$ts" \
+    '.cleaned_at = $ts | .updated_at = $ts' \
+    "$job_json")"
+
+  write_job_json "$job_dir" "$updated"
+  log "Cleanup complete for job $job_id."
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: status <job-id>  (bonus read-only helper)
+# ---------------------------------------------------------------------------
+cmd_status() {
+  [[ $# -lt 1 ]] && err "Usage: job status <job-id>"
+  local job_id="$1"
+  local job_dir="$JOBS_DIR/$job_id"
+  [[ -f "$job_dir/job.json" ]] || err "Job not found: $job_id"
+  jq '.' "$job_dir/job.json"
+}
+
+# ---------------------------------------------------------------------------
+# Subcommand: list  (bonus read-only helper)
+# ---------------------------------------------------------------------------
+cmd_list() {
+  if [[ ! -d "$JOBS_DIR" ]]; then
+    log "No jobs directory found."
+    echo "[]"
+    return 0
+  fi
+  local results=()
+  for jf in "$JOBS_DIR"/*/job.json; do
+    [[ -f "$jf" ]] && results+=("$(cat "$jf")")
+  done
+  if [[ ${#results[@]} -eq 0 ]]; then
+    echo "[]"
+  else
+    # Output as JSON array
+    printf '%s\n' "${results[@]}" | jq -s '.'
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+SUBCOMMAND="${1:-help}"
+shift 2>/dev/null || true
+
+case "$SUBCOMMAND" in
+  queue)    cmd_queue    "$@" ;;
+  create)   cmd_create   "$@" ;;
+  advance)  cmd_advance  "$@" ;;
+  feedback) cmd_feedback "$@" ;;
+  metrics)  cmd_metrics  "$@" ;;
+  cleanup)  cmd_cleanup  "$@" ;;
+  status)   cmd_status   "$@" ;;
+  list)     cmd_list     "$@" ;;
+  help|--help|-h)
+    cat <<'USAGE'
+factory/bin/job — Sole writer of factory/jobs/<job-id>/job.json
+
+Subcommands:
+  queue                                              Poll open issues with factory label
+  create <issue-number>                              Create a new job (branch + worktree + job.json)
+  advance <job-id> <stage>                           Advance job to next stage
+  feedback <job-id> <message>                        Record human feedback and reset to build
+  metrics <job-id> <stage> <in> <out> <duration_s>  Log per-stage cost/timing metrics
+  cleanup <job-id>                                   Remove worktree + branch after merge/reject
+  status  <job-id>                                   Print job.json (read-only)
+  list                                               List all jobs as JSON array (read-only)
+
+Stage machine:
+  intake -> spec -> build -> gate -> review -> approve -> done
+                                                       -> needs-human
+                                                       -> rejected
+USAGE
+    ;;
+  *)
+    err "Unknown subcommand '$SUBCOMMAND'. Run 'job help' for usage."
+    ;;
+esac

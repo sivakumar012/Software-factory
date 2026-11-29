@@ -1,0 +1,31 @@
+{
+  "concurrency": 3,
+  "max_rework_rounds": 2,
+  "base_port": 4100,
+  "label": "factory",
+  "models": {
+    "intake":            "fast",
+    "spec":              "standard",
+    "builder":           "standard",
+    "reviewer_code":     "standard",
+    "reviewer_ux":       "fast",
+    "reviewer_ui":       "fast",
+    "reviewer_security": "standard",
+    "approver":          "reasoning"
+  },
+  "model_tiers": {
+    "fast":      "gemini-2.0-flash",
+    "standard":  "gemini-2.5-pro",
+    "reasoning": "gemini-2.5-pro-thinking"
+  },
+  "stages": [
+    "intake",
+    "spec",
+    "build",
+    "gate",
+    "review",
+    "approve",
+    "done"
+  ],
+  "terminal_stages": ["done", "needs-human", "rejected"]
+}
