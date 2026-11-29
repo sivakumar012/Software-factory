@@ -1,4 +1,4 @@
-# 🏭 Software Factory — V1
+# 🏭 Software Factory - V1
 
 An issue-driven, multi-agent software factory built for **Google Antigravity**. Software Factory autonomously turns GitHub Issues labeled `factory` into tested, verified, and reviewed Pull Requests through a deterministic, auditable multi-agent pipeline.
 
