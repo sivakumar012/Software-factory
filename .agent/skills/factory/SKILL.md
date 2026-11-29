@@ -148,6 +148,35 @@ factory/bin/run-agent --mode antigravity approver "$JOB_ID"
 
 ---
 
+### `/factory status [job-id]`
+
+Print status of all jobs, or a single job:
+
+```bash
+# All jobs
+factory/bin/job list | jq '[.[] | {id, status, risk, rework_rounds, updated_at}]'
+
+# Single job
+factory/bin/job status <job-id>
+```
+
+---
+
+### `/factory cleanup <job-id>`
+
+Remove the Git worktree and temporary branch after a job reaches a terminal
+state (`done` or `rejected`):
+
+```bash
+factory/bin/job cleanup <job-id>
+```
+
+This is safe to run only on terminal-state jobs. The job directory
+(`factory/jobs/<job-id>/`) is **kept** for audit purposes; only the worktree
+and branch are removed.
+
+---
+
 ### `/factory rework <job-id> "<notes>"`
 
 Record human feedback and reset the job to the `build` stage for another
