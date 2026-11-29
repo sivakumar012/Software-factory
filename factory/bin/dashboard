@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+# =============================================================================
+# factory/bin/dashboard  —  Lightweight local server for the Factory Dashboard
+#
+# Serves factory/dashboard.html and a JSON API over factory/jobs/*/job.json.
+#
+# Usage:
+#   factory/bin/dashboard              # starts on default port 4099
+#   factory/bin/dashboard --port 8080  # custom port
+#   factory/bin/dashboard --stop       # kill running instance
+#   factory/bin/dashboard --status     # check if running
+#
+# API endpoints served:
+#   GET /                                      → dashboard.html
+#   GET /api/jobs                              → JSON array of all job.json
+#   GET /api/jobs/<job-id>                     → single job.json
+#   GET /api/jobs/<job-id>/artifacts/<file>    → artifact file content
+#   GET /api/config                            → factory/config.json
+#   GET /api/health                            → {"ok":true}
+#
+# Requires Python 3 (always available on macOS) or Node.js as fallback.
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FACTORY_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$FACTORY_DIR/.." && pwd)"
+
+DASHBOARD_HTML="$FACTORY_DIR/dashboard.html"
+JOBS_DIR="$FACTORY_DIR/jobs"
+CONFIG_JSON="$FACTORY_DIR/config.json"
+PID_FILE="$FACTORY_DIR/.dashboard.pid"
+DEFAULT_PORT=4099
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+log()  { echo "[dashboard] $*"; }
+err()  { echo "[dashboard] ERROR: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Arg parsing
+# ---------------------------------------------------------------------------
+PORT="$DEFAULT_PORT"
+ACTION="start"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port|-p) PORT="$2"; shift 2 ;;
+    --stop)    ACTION="stop";   shift ;;
+    --status)  ACTION="status"; shift ;;
+    -h|--help)
+      sed -n '/^# Usage:/,/^# Requires/p' "$0" | grep '^#' | sed 's/^# \{0,2\}//'
+      exit 0 ;;
+    *) err "Unknown option: $1" ;;
+  esac
+done
+
+# ---------------------------------------------------------------------------
+# Stop / status helpers
+# ---------------------------------------------------------------------------
+cmd_stop() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE")"
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid"
+      rm -f "$PID_FILE"
+      log "Dashboard server (PID $pid) stopped."
+    else
+      log "No running server found (stale PID file removed)."
+      rm -f "$PID_FILE"
+    fi
+  else
+    log "No PID file found — server may not be running."
+  fi
+}
+
+cmd_status() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE")"
+    if kill -0 "$pid" 2>/dev/null; then
+      log "Dashboard server is RUNNING (PID $pid) on port $PORT."
+      log "Open: http://localhost:${PORT}"
+      exit 0
+    else
+      log "Dashboard server is NOT running (stale PID file)."
+      rm -f "$PID_FILE"
+      exit 1
+    fi
+  else
+    log "Dashboard server is NOT running."
+    exit 1
+  fi
+}
+
+case "$ACTION" in
+  stop)   cmd_stop;   exit 0 ;;
+  status) cmd_status; exit 0 ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Start
+# ---------------------------------------------------------------------------
+
+[[ -f "$DASHBOARD_HTML" ]] || err "dashboard.html not found at $DASHBOARD_HTML"
+[[ -f "$CONFIG_JSON"    ]] || err "config.json not found at $CONFIG_JSON"
+
+# Kill any existing instance on this port
+if [[ -f "$PID_FILE" ]]; then
+  OLD_PID="$(cat "$PID_FILE")"
+  kill "$OLD_PID" 2>/dev/null || true
+  rm -f "$PID_FILE"
+fi
+
+# ---------------------------------------------------------------------------
+# Prefer Python 3 (always on macOS)
+# ---------------------------------------------------------------------------
+if command -v python3 &>/dev/null; then
+
+log "Starting dashboard server on http://localhost:${PORT} (Python 3)..."
+log "Press Ctrl-C to stop, or run:  factory/bin/dashboard --stop"
+
+# Write Python server to a temp file so we can read it back easily
+PYTHON_SERVER="$(mktemp /tmp/factory-dashboard-XXXXXX.py)"
+trap 'rm -f "$PYTHON_SERVER"' EXIT
+
+cat > "$PYTHON_SERVER" <<'PYEOF'
+import sys, os, json, re
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import unquote
+
+FACTORY_DIR  = Path(sys.argv[1])
+JOBS_DIR     = FACTORY_DIR / "jobs"
+CONFIG_JSON  = FACTORY_DIR / "config.json"
+DASHBOARD_HTML = FACTORY_DIR / "dashboard.html"
+PORT         = int(sys.argv[2])
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass  # silence noisy access log; errors still print
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data, default=str).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", len(body))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_text(self, text, mime="text/plain", status=200):
+        body = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", len(body))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_file(self, path, mime="text/html"):
+        try:
+            body = Path(path).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", len(body))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except FileNotFoundError:
+            self.send_json({"error": "not found"}, 404)
+
+    def do_GET(self):
+        path = unquote(self.path.split("?")[0])
+
+        # Health check
+        if path == "/api/health":
+            self.send_json({"ok": True, "port": PORT})
+            return
+
+        # Config
+        if path == "/api/config":
+            try:
+                self.send_json(json.loads(CONFIG_JSON.read_text()))
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        # All jobs
+        if path == "/api/jobs":
+            jobs = []
+            if JOBS_DIR.exists():
+                for jf in sorted(JOBS_DIR.glob("*/job.json")):
+                    try:
+                        jobs.append(json.loads(jf.read_text()))
+                    except Exception:
+                        pass
+            self.send_json(jobs)
+            return
+
+        # Single job  /api/jobs/<id>
+        m = re.match(r"^/api/jobs/([^/]+)$", path)
+        if m:
+            job_id = m.group(1)
+            jf = JOBS_DIR / job_id / "job.json"
+            if jf.exists():
+                self.send_json(json.loads(jf.read_text()))
+            else:
+                self.send_json({"error": f"job {job_id} not found"}, 404)
+            return
+
+        # Artifact  /api/jobs/<id>/artifacts/<filename>
+        m = re.match(r"^/api/jobs/([^/]+)/artifacts/([^/]+\.md)$", path)
+        if m:
+            job_id, fname = m.group(1), m.group(2)
+            # Sanitise filename — only allow simple names with hyphens
+            if not re.match(r'^[a-z0-9][a-z0-9\-]*\.md$', fname):
+                self.send_json({"error": "invalid filename"}, 400)
+                return
+            art = JOBS_DIR / job_id / fname
+            if art.exists():
+                self.send_text(art.read_text(), "text/markdown")
+            else:
+                self.send_json({"error": "artifact not found"}, 404)
+            return
+
+        # Dashboard HTML (root or /index.html)
+        if path in ("/", "/index.html", "/dashboard.html"):
+            self.send_file(DASHBOARD_HTML, "text/html")
+            return
+
+        # 404
+        self.send_json({"error": f"unknown path: {path}"}, 404)
+
+server = HTTPServer(("", PORT), Handler)
+print(f"[dashboard] Server ready → http://localhost:{PORT}", flush=True)
+try:
+    server.serve_forever()
+except KeyboardInterrupt:
+    print("[dashboard] Stopped.", flush=True)
+PYEOF
+
+# Launch in background, capture PID
+python3 "$PYTHON_SERVER" "$FACTORY_DIR" "$PORT" &
+SERVER_PID=$!
+echo "$SERVER_PID" > "$PID_FILE"
+trap 'rm -f "$PYTHON_SERVER"' EXIT
+
+# Wait for server to be ready (up to 5s)
+for i in $(seq 1 10); do
+  sleep 0.5
+  if kill -0 "$SERVER_PID" 2>/dev/null; then
+    if python3 -c "
+import urllib.request, sys
+try:
+    urllib.request.urlopen('http://localhost:${PORT}/api/health', timeout=1)
+    sys.exit(0)
+except: sys.exit(1)
+" 2>/dev/null; then
+      log "Server ready → http://localhost:${PORT}"
+      log "PID: $SERVER_PID (stored in $PID_FILE)"
+      log ""
+      log "  Dashboard:  http://localhost:${PORT}"
+      log "  Jobs API:   http://localhost:${PORT}/api/jobs"
+      log "  Config API: http://localhost:${PORT}/api/config"
+      log "  Health:     http://localhost:${PORT}/api/health"
+      log ""
+      log "Stop with: factory/bin/dashboard --stop"
+      wait "$SERVER_PID"
+      exit 0
+    fi
+  else
+    err "Server process died immediately (PID $SERVER_PID)."
+  fi
+done
+err "Server did not respond within 5s."
+
+# ---------------------------------------------------------------------------
+# Node.js fallback
+# ---------------------------------------------------------------------------
+elif command -v node &>/dev/null; then
+
+log "Python 3 not found — falling back to Node.js ..."
+
+NODE_SERVER="$(mktemp /tmp/factory-dashboard-XXXXXX.mjs)"
+trap 'rm -f "$NODE_SERVER"' EXIT
+
+cat > "$NODE_SERVER" <<JSEOF
+import http from 'http';
+import fs   from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const FACTORY_DIR   = process.argv[2];
+const PORT          = parseInt(process.argv[3], 10);
+const JOBS_DIR      = path.join(FACTORY_DIR, 'jobs');
+const CONFIG_JSON   = path.join(FACTORY_DIR, 'config.json');
+const DASHBOARD_HTML= path.join(FACTORY_DIR, 'dashboard.html');
+
+function sendJSON(res, data, status=200) {
+  const body = Buffer.from(JSON.stringify(data));
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': body.length,
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(body);
+}
+
+function sendText(res, text, mime='text/plain') {
+  const body = Buffer.from(text);
+  res.writeHead(200, { 'Content-Type': mime, 'Content-Length': body.length });
+  res.end(body);
+}
+
+function readAllJobs() {
+  if (!fs.existsSync(JOBS_DIR)) return [];
+  return fs.readdirSync(JOBS_DIR)
+    .map(id => path.join(JOBS_DIR, id, 'job.json'))
+    .filter(p => fs.existsSync(p))
+    .map(p => { try { return JSON.parse(fs.readFileSync(p,'utf8')); } catch { return null; } })
+    .filter(Boolean)
+    .sort((a,b) => (a.created_at||'').localeCompare(b.created_at||''));
+}
+
+http.createServer((req, res) => {
+  const url = decodeURIComponent((req.url||'/').split('?')[0]);
+
+  if (url === '/api/health')
+    return sendJSON(res, {ok:true, port:PORT});
+
+  if (url === '/api/config') {
+    try { return sendJSON(res, JSON.parse(fs.readFileSync(CONFIG_JSON,'utf8'))); }
+    catch(e) { return sendJSON(res, {error:e.message}, 500); }
+  }
+
+  if (url === '/api/jobs')
+    return sendJSON(res, readAllJobs());
+
+  let m;
+  if ((m = url.match(/^\/api\/jobs\/([^/]+)$/))) {
+    const jf = path.join(JOBS_DIR, m[1], 'job.json');
+    if (fs.existsSync(jf)) return sendJSON(res, JSON.parse(fs.readFileSync(jf,'utf8')));
+    return sendJSON(res, {error:'not found'}, 404);
+  }
+
+  if ((m = url.match(/^\/api\/jobs\/([^/]+)\/artifacts\/([a-z0-9][a-z0-9\-]*\.md)$/))) {
+    const art = path.join(JOBS_DIR, m[1], m[2]);
+    if (fs.existsSync(art)) return sendText(res, fs.readFileSync(art,'utf8'), 'text/markdown');
+    return sendJSON(res, {error:'not found'}, 404);
+  }
+
+  if (['/','index.html','/dashboard.html'].includes(url)) {
+    const html = fs.readFileSync(DASHBOARD_HTML);
+    res.writeHead(200, {'Content-Type':'text/html','Cache-Control':'no-store'});
+    return res.end(html);
+  }
+
+  sendJSON(res, {error:'not found'}, 404);
+}).listen(PORT, () => {
+  console.log('[dashboard] Server ready → http://localhost:' + PORT);
+});
+JSEOF
+
+node "$NODE_SERVER" "$FACTORY_DIR" "$PORT" &
+SERVER_PID=$!
+echo "$SERVER_PID" > "$PID_FILE"
+
+sleep 1
+if kill -0 "$SERVER_PID" 2>/dev/null; then
+  log "Server ready → http://localhost:${PORT}"
+  wait "$SERVER_PID"
+else
+  err "Node.js server failed to start."
+fi
+
+else
+  err "Neither python3 nor node found. Install one to run the dashboard server."
+fi
