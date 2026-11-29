@@ -120,24 +120,34 @@ Work through every item. All must be ✔ for `APPROVE`.
 ## APPROVE Path (LOW risk, all checks pass)
 
 ```bash
-# 1. Create the Pull Request
-PR_URL="$(gh pr create \
-  --title "feat: $(jq -r '.title' "$JOB_JSON")" \
-  --body "$(cat "$JOB_DIR/spec.md")" \
-  --base main \
-  --head "$(jq -r '.branch' "$JOB_JSON")" \
-  --label "factory,auto-merge")"
+BRANCH="$(jq -r '.branch' "$JOB_JSON")"
+TITLE="feat: $(jq -r '.title' "$JOB_JSON")"
+BODY="$(cat "$JOB_DIR/spec.md")"
 
-echo "PR created: $PR_URL"
+# 1. Push the branch to remote
+git -C "$WORKTREE" push origin "$BRANCH"
 
-# 2. Auto-merge (squash) — requires branch protection to allow it
-gh pr merge "$PR_URL" --squash --auto --delete-branch
+# 2. Create the Pull Request via gh (or print web URL fallback)
+if command -v gh &>/dev/null && gh auth status &>/dev/null; then
+  PR_URL="$(gh pr create \
+    --title "$TITLE" \
+    --body "$BODY" \
+    --base main \
+    --head "$BRANCH" \
+    --label "factory,auto-merge")"
+  echo "PR created: $PR_URL"
+  # Auto-merge (squash)
+  gh pr merge "$PR_URL" --squash --auto --delete-branch
+  gh issue close "$ISSUE_NUMBER" --comment "Resolved by $PR_URL (auto-merged by Software Factory)" 2>/dev/null || true
+else
+  REPO_URL="$(git -C "$WORKTREE" remote get-url origin | sed 's/\.git$//')"
+  PR_URL="${REPO_URL}/compare/main...${BRANCH}?expand=1"
+  echo "Branch pushed: $BRANCH"
+  echo "Create and merge PR at: $PR_URL"
+fi
 
 # 3. Advance job state
 factory/bin/job advance "$JOB_ID" done
-
-# 4. Close the issue as completed
-gh issue close "$ISSUE_NUMBER" --comment "Resolved by $PR_URL (auto-merged by Software Factory)"
 ```
 
 ---
@@ -145,15 +155,28 @@ gh issue close "$ISSUE_NUMBER" --comment "Resolved by $PR_URL (auto-merged by So
 ## ESCALATE Path
 
 ```bash
-# 1. Create the Pull Request (open, not merged)
-PR_URL="$(gh pr create \
-  --title "feat: $(jq -r '.title' "$JOB_JSON")" \
-  --body "$(cat "$JOB_DIR/spec.md")" \
-  --base main \
-  --head "$(jq -r '.branch' "$JOB_JSON")" \
-  --label "factory,needs-review")"
+BRANCH="$(jq -r '.branch' "$JOB_JSON")"
+TITLE="feat: $(jq -r '.title' "$JOB_JSON")"
+BODY="$(cat "$JOB_DIR/spec.md")"
 
-echo "PR created (requires human review): $PR_URL"
+# 1. Push branch to remote
+git -C "$WORKTREE" push origin "$BRANCH"
+
+# 2. Create PR (open, not merged)
+if command -v gh &>/dev/null && gh auth status &>/dev/null; then
+  PR_URL="$(gh pr create \
+    --title "$TITLE" \
+    --body "$BODY" \
+    --base main \
+    --head "$BRANCH" \
+    --label "factory,needs-review")"
+  echo "PR created (requires human review): $PR_URL"
+else
+  REPO_URL="$(git -C "$WORKTREE" remote get-url origin | sed 's/\.git$//')"
+  PR_URL="${REPO_URL}/compare/main...${BRANCH}?expand=1"
+  echo "Branch pushed: $BRANCH"
+  echo "Open PR for review at: $PR_URL"
+fi
 
 # 2. Post an escalation comment on the issue
 gh issue comment "$ISSUE_NUMBER" --body "$(cat <<COMMENT

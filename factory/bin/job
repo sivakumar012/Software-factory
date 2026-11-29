@@ -26,13 +26,15 @@ CONFIG="$FACTORY_DIR/config.json"
 JOBS_DIR="$FACTORY_DIR/jobs"
 WORKTREES_ROOT="$REPO_ROOT/../worktrees"
 
-# Requires: jq, gh, git
-for cmd in jq gh git; do
+# Requires: jq, git (mandatory). gh is optional/checked per command.
+for cmd in jq git; do
   if ! command -v "$cmd" &>/dev/null; then
     echo "[job] ERROR: required command '$cmd' not found in PATH" >&2
     exit 1
   fi
 done
+
+has_gh() { command -v gh &>/dev/null; }
 
 # Load config helpers
 cfg() { jq -r "$1" "$CONFIG"; }
@@ -106,13 +108,18 @@ assign_port() {
 # Lists open GitHub issues with the factory label; outputs JSON array.
 # ---------------------------------------------------------------------------
 cmd_queue() {
+  if ! has_gh; then
+    log "WARNING: 'gh' CLI not found. Install with: brew install gh && gh auth login"
+    echo "[]"
+    return 0
+  fi
   log "Polling open issues with label='$LABEL' ..."
   local issues
   issues="$(gh issue list \
     --label "$LABEL" \
     --state open \
     --json number,title,createdAt,assignees,labels \
-    --limit "$((CONCURRENCY * 10))")"
+    --limit "$((CONCURRENCY * 10))" 2>/dev/null || echo "[]")"
 
   local count
   count="$(echo "$issues" | jq 'length')"
@@ -121,11 +128,12 @@ cmd_queue() {
 }
 
 # ---------------------------------------------------------------------------
-# Subcommand: create <issue-number>
+# Subcommand: create <issue-number> [title]
 # ---------------------------------------------------------------------------
 cmd_create() {
-  [[ $# -lt 1 ]] && err "Usage: job create <issue-number>"
+  [[ $# -lt 1 ]] && err "Usage: job create <issue-number> [title]"
   local issue_number="$1"
+  local custom_title="${2:-}"
   [[ "$issue_number" =~ ^[0-9]+$ ]] || err "Issue number must be an integer."
 
   local job_id
@@ -139,12 +147,22 @@ cmd_create() {
     return 0
   fi
 
-  # Fetch issue metadata from GitHub
-  log "Fetching issue #$issue_number from GitHub ..."
-  local issue_data
-  issue_data="$(gh issue view "$issue_number" --json number,title,body,labels,createdAt)"
-  local title
-  title="$(echo "$issue_data" | jq -r '.title')"
+  local title="Issue #$issue_number"
+  if [[ -n "$custom_title" ]]; then
+    title="$custom_title"
+  elif has_gh; then
+    log "Fetching issue #$issue_number from GitHub ..."
+    local issue_data
+    if issue_data="$(gh issue view "$issue_number" --json number,title,body,labels,createdAt 2>/dev/null)"; then
+      local fetched_title
+      fetched_title="$(echo "$issue_data" | jq -r '.title // empty')"
+      [[ -n "$fetched_title" ]] && title="$fetched_title"
+    else
+      log "Could not fetch issue from GitHub API; falling back to '$title'"
+    fi
+  else
+    log "GitHub CLI ('gh') not found; using fallback title '$title'"
+  fi
 
   # Create job directory
   mkdir -p "$job_dir"
@@ -479,8 +497,8 @@ case "$SUBCOMMAND" in
 factory/bin/job — Sole writer of factory/jobs/<job-id>/job.json
 
 Subcommands:
-  queue                                              Poll open issues with factory label
-  create <issue-number>                              Create a new job (branch + worktree + job.json)
+  queue                                              Poll open issues with factory label (requires gh)
+  create <issue-number> [title]                      Create a new job (branch + worktree + job.json)
   advance <job-id> <stage>                           Advance job to next stage
   feedback <job-id> <message>                        Record human feedback and reset to build
   metrics <job-id> <stage> <in> <out> <duration_s>  Log per-stage cost/timing metrics
