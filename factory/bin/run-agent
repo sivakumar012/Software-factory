@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+# =============================================================================
+# factory/bin/run-agent  —  Sub-agent dispatcher for Software Factory
+#
+# Supports two execution modes:
+#
+#   1. ANTIGRAVITY (default)
+#      Emits a structured JSON task-handoff payload to stdout and signals
+#      Antigravity's Agent Manager to execute the role concurrently via its
+#      native sub-agent/skill system.
+#
+#   2. HEADLESS CLI (--headless)
+#      Directly invokes a supported headless AI CLI (gemini / codex / claude)
+#      inside the ticket's isolated Git worktree for unattended batch runs.
+#
+# Usage:
+#   run-agent [options] <role> <job-id>
+#
+# Options:
+#   --mode antigravity|headless   Execution mode (default: antigravity)
+#   --cli  gemini|codex|claude    Headless CLI to use (default: auto-detect)
+#   --dry-run                     Print the payload/command without executing
+#   --timeout <seconds>           Max seconds to wait for headless response (default: 300)
+#   -h, --help                    Show this help
+#
+# Required for all modes:
+#   <role>    Agent role: intake|spec|builder|reviewer-code|reviewer-ux|
+#                         reviewer-ui|reviewer-security|approver
+#   <job-id>  Factory job ID (factory-<issue>-<sha>)
+#
+# Environment (all auto-detected from job.json if not set):
+#   WORKTREE      Path to the Git worktree
+#   PORT          Assigned dev-server port
+#   ARTIFACTS_DIR Path where role artifacts are written (default: factory/jobs/<job-id>/)
+#   FACTORY_ROOT  Path to the factory/ directory (auto-detected)
+#
+# Antigravity payload written to:
+#   factory/jobs/<job-id>/dispatch-<role>.json
+#
+# Headless output written to:
+#   factory/jobs/<job-id>/<role-artifact>.md
+# =============================================================================
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FACTORY_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$FACTORY_DIR/.." && pwd)"
+CONFIG="$FACTORY_DIR/config.json"
+JOBS_DIR="$FACTORY_DIR/jobs"
+AGENTS_DIR="$REPO_ROOT/.agent/skills/factory/agents"
+
+# ---------------------------------------------------------------------------
+# Defaults
+# ---------------------------------------------------------------------------
+MODE="antigravity"
+HEADLESS_CLI=""
+DRY_RUN=0
+TIMEOUT=300
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+log()  { echo "[run-agent] $*"; }
+err()  { echo "[run-agent] ERROR: $*" >&2; exit 1; }
+now()  { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+
+# ---------------------------------------------------------------------------
+# Role → artifact filename mapping
+# ---------------------------------------------------------------------------
+role_artifact() {
+  case "$1" in
+    intake)            echo "intake.md" ;;
+    spec)              echo "spec.md" ;;
+    builder)           echo "build.md" ;;
+    reviewer-code)     echo "review-code.md" ;;
+    reviewer-ux)       echo "review-ux.md" ;;
+    reviewer-ui)       echo "review-ui.md" ;;
+    reviewer-security) echo "review-security.md" ;;
+    approver)          echo "decision.md" ;;
+    *)                 echo "${1}.md" ;;
+  esac
+}
+
+# Role → prompt file mapping
+role_prompt() {
+  case "$1" in
+    intake)            echo "intake.md" ;;
+    spec)              echo "spec-writer.md" ;;
+    builder)           echo "builder.md" ;;
+    reviewer-code)     echo "reviewer-code.md" ;;
+    reviewer-ux)       echo "reviewer-ux.md" ;;
+    reviewer-ui)       echo "reviewer-ui.md" ;;
+    reviewer-security) echo "reviewer-security.md" ;;
+    approver)          echo "approver.md" ;;
+    *)                 err "Unknown role: $1" ;;
+  esac
+}
+
+# Role → model tier from config
+role_model_key() {
+  case "$1" in
+    intake)            echo "intake" ;;
+    spec)              echo "spec" ;;
+    builder)           echo "builder" ;;
+    reviewer-code)     echo "reviewer_code" ;;
+    reviewer-ux)       echo "reviewer_ux" ;;
+    reviewer-ui)       echo "reviewer_ui" ;;
+    reviewer-security) echo "reviewer_security" ;;
+    approver)          echo "approver" ;;
+    *)                 err "Unknown role: $1" ;;
+  esac
+}
+
+# Role → human-readable description
+role_description() {
+  case "$1" in
+    intake)            echo "Evaluate issue clarity, scope, and risk tier" ;;
+    spec)              echo "Write technical acceptance criteria and target files" ;;
+    builder)           echo "Implement changes, run checks, verify UI" ;;
+    reviewer-code)     echo "Inspect diff and assess code quality" ;;
+    reviewer-ux)       echo "Inspect UX flows via browser agent" ;;
+    reviewer-ui)       echo "Inspect visual layout and responsiveness via browser agent" ;;
+    reviewer-security) echo "Inspect diff for security vulnerabilities" ;;
+    approver)          echo "Verify acceptance criteria and approve or escalate" ;;
+    *)                 echo "Unknown role" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode)      MODE="$2";        shift 2 ;;
+    --cli)       HEADLESS_CLI="$2"; shift 2 ;;
+    --dry-run)   DRY_RUN=1;        shift ;;
+    --timeout)   TIMEOUT="$2";     shift 2 ;;
+    -h|--help)
+      sed -n '/^# Usage:/,/^# =====$/p' "$0" | grep '^#' | sed 's/^# \{0,2\}//'
+      exit 0 ;;
+    --) shift; POSITIONAL+=("$@"); break ;;
+    -*) err "Unknown option: $1" ;;
+    *)  POSITIONAL+=("$1"); shift ;;
+  esac
+done
+
+[[ ${#POSITIONAL[@]} -lt 2 ]] && err "Usage: run-agent [options] <role> <job-id>"
+ROLE="${POSITIONAL[0]}"
+JOB_ID="${POSITIONAL[1]}"
+
+# Validate role
+case "$ROLE" in
+  intake|spec|builder|reviewer-code|reviewer-ux|reviewer-ui|reviewer-security|approver) ;;
+  *) err "Invalid role '$ROLE'. Valid: intake spec builder reviewer-code reviewer-ux reviewer-ui reviewer-security approver" ;;
+esac
+
+# Validate mode
+case "$MODE" in
+  antigravity|headless) ;;
+  *) err "Invalid mode '$MODE'. Valid: antigravity headless" ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Load job state
+# ---------------------------------------------------------------------------
+JOB_DIR="$JOBS_DIR/$JOB_ID"
+JOB_JSON="$JOB_DIR/job.json"
+
+[[ -f "$JOB_JSON" ]] || err "Job not found: $JOB_ID (expected $JOB_JSON)"
+
+WORKTREE="${WORKTREE:-$(jq -r '.worktree' "$JOB_JSON")}"
+PORT="${PORT:-$(jq -r '.port' "$JOB_JSON")}"
+ISSUE_NUMBER="$(jq -r '.issue_number' "$JOB_JSON")"
+ISSUE_TITLE="$(jq -r '.title' "$JOB_JSON")"
+JOB_STATUS="$(jq -r '.status' "$JOB_JSON")"
+RISK="$(jq -r '.risk // "unknown"' "$JOB_JSON")"
+REWORK_ROUNDS="$(jq -r '.rework_rounds' "$JOB_JSON")"
+ARTIFACTS_DIR="${ARTIFACTS_DIR:-$JOB_DIR}"
+
+PROMPT_FILE="$AGENTS_DIR/$(role_prompt "$ROLE")"
+ARTIFACT_FILE="$ARTIFACTS_DIR/$(role_artifact "$ROLE")"
+DISPATCH_FILE="$JOB_DIR/dispatch-${ROLE}.json"
+
+MODEL_KEY="$(role_model_key "$ROLE")"
+MODEL_TIER="$(jq -r ".models[\"$MODEL_KEY\"]" "$CONFIG")"
+MODEL_ID="$(jq -r ".model_tiers[\"$MODEL_TIER\"]" "$CONFIG")"
+
+# If risk is HIGH and role is reviewer-code → escalate to reasoning tier
+if [[ "$RISK" == "HIGH" && "$ROLE" == "reviewer-code" ]]; then
+  MODEL_TIER="reasoning"
+  MODEL_ID="$(jq -r '.model_tiers["reasoning"]' "$CONFIG")"
+  log "HIGH risk detected: escalating reviewer-code to reasoning tier ($MODEL_ID)"
+fi
+
+log "Dispatching role='$ROLE'  job='$JOB_ID'  mode='$MODE'  model='$MODEL_ID'"
+
+# ---------------------------------------------------------------------------
+# Mode: ANTIGRAVITY
+# ---------------------------------------------------------------------------
+dispatch_antigravity() {
+  local ts
+  ts="$(now)"
+
+  # Build the structured task-handoff payload
+  local payload
+  payload="$(jq -n \
+    --arg  schema_version  "1.0" \
+    --arg  dispatched_at   "$ts" \
+    --arg  job_id          "$JOB_ID" \
+    --arg  role            "$ROLE" \
+    --arg  description     "$(role_description "$ROLE")" \
+    --arg  model_tier      "$MODEL_TIER" \
+    --arg  model_id        "$MODEL_ID" \
+    --arg  prompt_path     "$PROMPT_FILE" \
+    --arg  worktree        "$WORKTREE" \
+    --argjson port         "$PORT" \
+    --arg  artifact_path   "$ARTIFACT_FILE" \
+    --arg  job_json_path   "$JOB_JSON" \
+    --arg  checks_script   "$FACTORY_DIR/checks.sh" \
+    --arg  job_bin         "$FACTORY_DIR/bin/job" \
+    --argjson issue_number "$ISSUE_NUMBER" \
+    --arg  issue_title     "$ISSUE_TITLE" \
+    --arg  status          "$JOB_STATUS" \
+    --arg  risk            "$RISK" \
+    --argjson rework_rounds "$REWORK_ROUNDS" \
+    '{
+      schema_version:  $schema_version,
+      dispatched_at:   $dispatched_at,
+      job: {
+        id:            $job_id,
+        status:        $status,
+        issue_number:  $issue_number,
+        issue_title:   $issue_title,
+        risk:          $risk,
+        rework_rounds: $rework_rounds
+      },
+      agent: {
+        role:          $role,
+        description:   $description,
+        model_tier:    $model_tier,
+        model_id:      $model_id,
+        prompt_path:   $prompt_path
+      },
+      environment: {
+        worktree:      $worktree,
+        port:          $port,
+        artifact_path: $artifact_path,
+        job_json_path: $job_json_path,
+        checks_script: $checks_script,
+        job_bin:       $job_bin
+      }
+    }')"
+
+  # Persist dispatch record
+  if [[ "$DRY_RUN" == "0" ]]; then
+    mkdir -p "$JOB_DIR"
+    echo "$payload" > "$DISPATCH_FILE"
+    log "Dispatch payload written: $DISPATCH_FILE"
+  fi
+
+  # Emit the payload to stdout so Antigravity's Agent Manager can consume it.
+  # The Agent Manager reads JSON from stdout tagged with FACTORY_DISPATCH.
+  echo "FACTORY_DISPATCH:$(echo "$payload" | jq -c .)"
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo ""
+    echo "--- [dry-run] Payload preview ---"
+    echo "$payload" | jq .
+    echo "---------------------------------"
+    return 0
+  fi
+
+  # Also write a human-readable dispatch summary to the job directory
+  cat > "$JOB_DIR/dispatch-${ROLE}.log" <<EOF
+# Agent Dispatch Record
+
+Role:        $ROLE
+Job:         $JOB_ID
+Model:       $MODEL_ID ($MODEL_TIER)
+Dispatched:  $ts
+Prompt:      $PROMPT_FILE
+Worktree:    $WORKTREE
+Port:        $PORT
+Artifact:    $ARTIFACT_FILE
+EOF
+
+  log "Agent dispatched. Waiting for Antigravity Agent Manager to execute."
+}
+
+# ---------------------------------------------------------------------------
+# Mode: HEADLESS
+# ---------------------------------------------------------------------------
+detect_headless_cli() {
+  for candidate in gemini codex claude; do
+    command -v "$candidate" &>/dev/null && echo "$candidate" && return
+  done
+  err "No headless CLI found (tried: gemini, codex, claude). Install one or use --mode antigravity."
+}
+
+dispatch_headless() {
+  local cli="${HEADLESS_CLI:-$(detect_headless_cli)}"
+  log "Headless CLI: $cli"
+
+  [[ -f "$PROMPT_FILE" ]] || err "Prompt file not found: $PROMPT_FILE"
+  [[ -d "$WORKTREE" ]]   || err "Worktree directory not found: $WORKTREE"
+
+  # Build the context injection prefix prepended before the role prompt
+  local context_block
+  context_block="$(cat <<CONTEXT_EOF
+---
+# Software Factory — Job Context
+
+Job ID:        $JOB_ID
+Issue:         #${ISSUE_NUMBER} — ${ISSUE_TITLE}
+Role:          $ROLE
+Status:        $JOB_STATUS
+Risk:          $RISK
+Rework Rounds: $REWORK_ROUNDS
+Worktree:      $WORKTREE
+Port:          $PORT
+Artifact Path: $ARTIFACT_FILE
+Job JSON:      $JOB_JSON
+Checks Script: $FACTORY_DIR/checks.sh
+Job CLI:       $FACTORY_DIR/bin/job
+
+Write your output artifact to: $ARTIFACT_FILE
+When done, run:  $FACTORY_DIR/bin/job advance $JOB_ID <next-stage>
+---
+
+CONTEXT_EOF
+)"
+
+  # Combine context + role prompt into a temp file
+  local combined_prompt
+  combined_prompt="$(mktemp /tmp/factory-prompt-XXXXXX.md)"
+  printf '%s\n\n' "$context_block" > "$combined_prompt"
+  cat "$PROMPT_FILE" >> "$combined_prompt"
+  trap 'rm -f "$combined_prompt"' EXIT
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "--- [dry-run] Would run: ---"
+    case "$cli" in
+      gemini) echo "  gemini -p \"$(cat "$combined_prompt")\"" ;;
+      codex)  echo "  codex exec --worktree \"$WORKTREE\" \"$(cat "$combined_prompt")\"" ;;
+      claude) echo "  claude -p \"$(cat "$combined_prompt")\"" ;;
+    esac
+    echo "  Output → $ARTIFACT_FILE"
+    echo "----------------------------"
+    rm -f "$combined_prompt"
+    trap - EXIT
+    return 0
+  fi
+
+  mkdir -p "$ARTIFACTS_DIR"
+  local start_ts
+  start_ts="$(date +%s)"
+
+  local exit_code=0
+  case "$cli" in
+    gemini)
+      log "Running: gemini -p <prompt> (timeout: ${TIMEOUT}s)"
+      timeout "$TIMEOUT" gemini -p "$(cat "$combined_prompt")" \
+        > "$ARTIFACT_FILE" 2>&1 || exit_code=$?
+      ;;
+    codex)
+      log "Running: codex exec inside worktree (timeout: ${TIMEOUT}s)"
+      (cd "$WORKTREE" && timeout "$TIMEOUT" codex exec \
+        --model "$MODEL_ID" \
+        "$(cat "$combined_prompt")") \
+        > "$ARTIFACT_FILE" 2>&1 || exit_code=$?
+      ;;
+    claude)
+      log "Running: claude -p <prompt> (timeout: ${TIMEOUT}s)"
+      timeout "$TIMEOUT" claude -p "$(cat "$combined_prompt")" \
+        > "$ARTIFACT_FILE" 2>&1 || exit_code=$?
+      ;;
+    *)
+      err "Unsupported headless CLI: $cli"
+      ;;
+  esac
+
+  local end_ts
+  end_ts="$(date +%s)"
+  local duration=$(( end_ts - start_ts ))
+
+  rm -f "$combined_prompt"
+  trap - EXIT
+
+  if [[ "$exit_code" -ne 0 ]]; then
+    log "ERROR: headless CLI exited with code $exit_code after ${duration}s."
+    log "Partial output (if any) written to: $ARTIFACT_FILE"
+    exit "$exit_code"
+  fi
+
+  log "Headless run complete in ${duration}s. Artifact: $ARTIFACT_FILE"
+
+  # Record timing metrics into job.json via the job CLI
+  local tokens_estimate_in=1000   # placeholder; real CLIs log to stderr
+  local tokens_estimate_out=500
+  "$FACTORY_DIR/bin/job" metrics "$JOB_ID" "$ROLE" \
+    "$tokens_estimate_in" "$tokens_estimate_out" "$duration" 2>/dev/null || true
+
+  # Verify the artifact starts with the expected verdict/status header
+  verify_artifact_header
+}
+
+# ---------------------------------------------------------------------------
+# Artifact header verification
+# ---------------------------------------------------------------------------
+verify_artifact_header() {
+  [[ -f "$ARTIFACT_FILE" ]] || { log "WARNING: Artifact not created: $ARTIFACT_FILE"; return 1; }
+
+  local first_line
+  first_line="$(head -1 "$ARTIFACT_FILE")"
+  local ok=0
+
+  case "$ROLE" in
+    intake)
+      echo "$first_line" | grep -qE 'VERDICT: (ACCEPT|REJECT|CLARIFY)' && ok=1
+      ;;
+    spec)
+      echo "$first_line" | grep -qE '(# Specification|## Acceptance Criteria)' && ok=1
+      ;;
+    builder)
+      echo "$first_line" | grep -qE 'STATUS: (READY|BLOCKED)' && ok=1
+      ;;
+    reviewer-code|reviewer-security)
+      echo "$first_line" | grep -qE 'VERDICT: (PASS|CHANGES)' && ok=1
+      ;;
+    reviewer-ux|reviewer-ui)
+      echo "$first_line" | grep -qE 'VERDICT: (PASS|CHANGES)' && ok=1
+      ;;
+    approver)
+      echo "$first_line" | grep -qE 'DECISION: (APPROVE|ESCALATE)' && ok=1
+      ;;
+  esac
+
+  if [[ "$ok" == "1" ]]; then
+    log "Artifact header verified: '$first_line'"
+  else
+    log "WARNING: Artifact header does not match expected format for role '$ROLE'."
+    log "  Expected pattern documented in .agent/skills/factory/agents/$(role_prompt "$ROLE")"
+    log "  Got: '$first_line'"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+case "$MODE" in
+  antigravity) dispatch_antigravity ;;
+  headless)    dispatch_headless ;;
+esac
